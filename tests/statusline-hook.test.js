@@ -287,3 +287,120 @@ describe('statusline hook chained enforcer integration', () => {
     assert.match(clean, /\n.*model.*enforcer.*dir/i);
   });
 });
+
+describe('statusline hook model-scoped weekly segments', () => {
+  const crypto = require('crypto');
+  const UNREACHABLE = 'http://127.0.0.1:9/';
+
+  function usageCachePath(claudeDir) {
+    const key = crypto.createHash('sha1').update(path.resolve(claudeDir)).digest('hex').slice(0, 8);
+    return path.join(os.tmpdir(), `claude-statusline-usage-${key}.json`);
+  }
+
+  function writeCache(claudeDir, fetchedAt, body) {
+    fs.writeFileSync(usageCachePath(claudeDir), JSON.stringify({ fetchedAt, body }), 'utf8');
+  }
+
+  function writeCredentials(claudeDir) {
+    fs.writeFileSync(path.join(claudeDir, '.credentials.json'), JSON.stringify({
+      claudeAiOauth: { accessToken: 'test-token', expiresAt: Date.now() + 3600_000 }
+    }), 'utf8');
+  }
+
+  function usageBody(fablePct) {
+    const futureWeek = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+    return {
+      five_hour: { utilization: 1, resets_at: futureWeek },
+      seven_day: { utilization: 11, resets_at: futureWeek },
+      seven_day_opus: { utilization: 30, resets_at: futureWeek },
+      seven_day_sonnet: { utilization: 55, resets_at: futureWeek },
+      limits: [
+        { kind: 'weekly_all', group: 'weekly', percent: 11, resets_at: futureWeek, scope: null },
+        { kind: 'weekly_scoped', group: 'weekly', percent: fablePct, resets_at: futureWeek, scope: { model: { id: null, display_name: 'Fable' } }, is_active: true }
+      ]
+    };
+  }
+
+  const snapshot = enabled => ({
+    enabled,
+    separator: ' | ',
+    sepColor: 'gray',
+    sepBold: false,
+    sepDim: false,
+    showCaptions: false,
+    overrides: {
+      model: { bracket: 'square', caseTransform: 'upper', color: 'orange' }
+    }
+  });
+
+  it('renders weeklyFableBar, weeklyOpus and weeklySonnetBar from a fresh usage cache', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-modelweekly-'));
+    const result = runHook(cwd, snapshot(['model', 'weeklyFableBar', 'weeklyOpus', 'weeklySonnetBar']), {}, {},
+      (root, claudeDir) => writeCache(claudeDir, Date.now(), usageBody(12)));
+
+    const clean = result.stdout.replace(/\x1B\[[0-9;]*m/g, '');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(clean, /█░░░░░░░░░ 12% \(3d 0h\)/);
+    assert.match(clean, /◑ 30% \(3d 0h\)/);
+    assert.match(clean, /█████░░░░░ 55% \(3d 0h\)/);
+    assert.equal(result.stderr, '');
+  });
+
+  it('hides model-scoped weekly segments when the usage body has no such windows', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-modelweekly-none-'));
+    const body = usageBody(12);
+    body.seven_day_opus = null;
+    body.seven_day_sonnet = null;
+    body.limits = body.limits.filter(row => row.kind !== 'weekly_scoped');
+    const result = runHook(cwd, snapshot(['model', 'weeklyFable', 'weeklyFableBar', 'weeklyOpusBar', 'weeklySonnet']), {}, {},
+      (root, claudeDir) => writeCache(claudeDir, Date.now(), body));
+
+    const clean = result.stdout.replace(/\x1B\[[0-9;]*m/g, '');
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(clean, /[█░◑]/);
+    assert.equal(result.stderr, '');
+  });
+
+  it('does not read credentials or call the usage endpoint unless a model-scoped segment is enabled', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-modelweekly-off-'));
+    let cachePath = '';
+    const result = runHook(cwd, snapshot(['model', 'weeklyBar']), { CLAUDE_STATUSLINE_USAGE_URL: UNREACHABLE }, {},
+      (root, claudeDir) => { writeCredentials(claudeDir); cachePath = usageCachePath(claudeDir); });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(cachePath), false);
+    assert.equal(result.stderr, '');
+  });
+
+  it('keeps the stale usage cache and records the failure when the endpoint is unreachable', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-modelweekly-stale-'));
+    let cachePath = '';
+    const result = runHook(cwd, snapshot(['model', 'weeklyFableBar']), { CLAUDE_STATUSLINE_USAGE_URL: UNREACHABLE }, {},
+      (root, claudeDir) => {
+        writeCredentials(claudeDir);
+        writeCache(claudeDir, Date.now() - 10 * 60_000, usageBody(12));
+        cachePath = usageCachePath(claudeDir);
+      });
+
+    const clean = result.stdout.replace(/\x1B\[[0-9;]*m/g, '');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(clean, /█░░░░░░░░░ 12%/);
+    assert.match(result.stderr, /usage/i);
+    const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.equal(typeof cache.failedAt, 'number');
+    assert.equal(cache.body.limits[1].percent, 12);
+  });
+
+  it('hides model-scoped segments and stays quiet when no credentials file exists', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-modelweekly-nocreds-'));
+    let cachePath = '';
+    const result = runHook(cwd, snapshot(['model', 'weeklyFableBar']), { CLAUDE_STATUSLINE_USAGE_URL: UNREACHABLE }, {},
+      (root, claudeDir) => { cachePath = usageCachePath(claudeDir); });
+
+    const clean = result.stdout.replace(/\x1B\[[0-9;]*m/g, '');
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(clean, /[█░◑]/);
+    assert.equal(fs.existsSync(cachePath), false);
+    assert.equal(result.stderr, '');
+  });
+});

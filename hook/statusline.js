@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 
 function tryLoadPresetCommon() {
   const candidates = [
@@ -545,12 +546,131 @@ function readGsdUpdate(homeDir) {
   }
 }
 
+// Model-scoped weekly quotas (Fable / Opus / Sonnet) are not part of the statusline
+// stdin payload; Claude Code only forwards five_hour, seven_day and spend_limit there.
+// They come from the claude.ai usage endpoint, using the OAuth token Claude Code
+// already keeps in <claudeDir>/.credentials.json. The fetch only happens when a
+// weeklyFable* / weeklyOpus* / weeklySonnet* segment is enabled, is cached in
+// os.tmpdir() for USAGE_CACHE_TTL_MS, and never touches the refresh token.
+const USAGE_ENDPOINT = process.env.CLAUDE_STATUSLINE_USAGE_URL || 'https://api.anthropic.com/api/oauth/usage';
+const USAGE_CACHE_TTL_MS = 60_000;
+const USAGE_FETCH_TIMEOUT_MS = 2500;
+const MODEL_WEEKLY_SEGMENT_IDS = ['weeklyFable', 'weeklyFableBar', 'weeklyOpus', 'weeklyOpusBar', 'weeklySonnet', 'weeklySonnetBar'];
+
+function usageCachePath(claudeDir) {
+  const key = crypto.createHash('sha1').update(path.resolve(claudeDir)).digest('hex').slice(0, 8);
+  return path.join(os.tmpdir(), `claude-statusline-usage-${key}.json`);
+}
+
+function readUsageCache(cachePath) {
+  if (!fs.existsSync(cachePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (error) {
+    process.stderr.write(`statusline: unreadable usage cache ${cachePath}: ${error.message}\n`);
+    return null;
+  }
+}
+
+function readOauthAccessToken(claudeDir) {
+  const credentialsPath = path.join(claudeDir, '.credentials.json');
+  let raw;
+  try {
+    raw = fs.readFileSync(credentialsPath, 'utf8');
+  } catch (error) {
+    // No credentials file is the normal state for API-key, Bedrock/Vertex and keychain-only setups.
+    if (error.code !== 'ENOENT') process.stderr.write(`statusline: cannot read ${credentialsPath}: ${error.message}\n`);
+    return null;
+  }
+  try {
+    const token = JSON.parse(raw)?.claudeAiOauth?.accessToken;
+    return typeof token === 'string' && token ? token : null;
+  } catch (error) {
+    process.stderr.write(`statusline: malformed ${credentialsPath}: ${error.message}\n`);
+    return null;
+  }
+}
+
+async function loadUsageBody(claudeDir) {
+  const cachePath = usageCachePath(claudeDir);
+  const cached = readUsageCache(cachePath);
+  const now = Date.now();
+  if (cached && (now - (cached.fetchedAt || 0) < USAGE_CACHE_TTL_MS || now - (cached.failedAt || 0) < USAGE_CACHE_TTL_MS)) {
+    return cached.body ?? null;
+  }
+
+  const token = readOauthAccessToken(claudeDir);
+  if (!token) return cached?.body ?? null;
+
+  let body = null;
+  let failure = '';
+  try {
+    const response = await fetch(USAGE_ENDPOINT, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'anthropic-beta': 'oauth-2025-04-20',
+        'User-Agent': 'claude-code/2.1.0',
+      },
+      signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS),
+    });
+    if (response.ok) {
+      const parsed = await response.json();
+      if (parsed && typeof parsed === 'object') body = parsed;
+      else failure = 'non-object body';
+    } else {
+      // 401 means Claude Code is mid token rotation; the file is re-read on the next miss.
+      failure = `HTTP ${response.status}`;
+    }
+  } catch (error) {
+    failure = error.name === 'TimeoutError'
+      ? `timeout after ${USAGE_FETCH_TIMEOUT_MS}ms`
+      : (error.cause?.code || error.message);
+  }
+
+  if (failure) {
+    process.stderr.write(`statusline: usage fetch failed (${failure}); ${cached?.body ? 'showing cached model-scoped weekly quotas' : 'model-scoped weekly segments hidden'}\n`);
+  }
+  const record = body ? { fetchedAt: now, body } : { ...(cached || {}), failedAt: now };
+  try {
+    fs.writeFileSync(cachePath, JSON.stringify(record));
+  } catch (error) {
+    process.stderr.write(`statusline: cannot write usage cache ${cachePath}: ${error.message}\n`);
+  }
+  return body ?? cached?.body ?? null;
+}
+
+// Convert a usage-endpoint window (utilization 0-100, ISO resets_at) to the
+// { used_percentage, resets_at (unix seconds) } shape the stdin rate_limits use.
+function toRateLimitWindow(utilization, resetsAt) {
+  if (typeof utilization !== 'number' || !Number.isFinite(utilization)) return null;
+  const resetSec = typeof resetsAt === 'string' ? Date.parse(resetsAt) / 1000 : Number(resetsAt);
+  return { used_percentage: utilization, resets_at: Number.isFinite(resetSec) ? resetSec : null };
+}
+
+function extractModelWeeklyWindows(body) {
+  if (!body || typeof body !== 'object') return {};
+  const windows = {
+    opus: toRateLimitWindow(body.seven_day_opus?.utilization, body.seven_day_opus?.resets_at),
+    sonnet: toRateLimitWindow(body.seven_day_sonnet?.utilization, body.seven_day_sonnet?.resets_at),
+    fable: null,
+  };
+  for (const row of Array.isArray(body.limits) ? body.limits : []) {
+    if (!row || row.kind !== 'weekly_scoped') continue;
+    const name = String(row.scope?.model?.display_name || '').toLowerCase();
+    if (name === 'fable' && !windows.fable) windows.fable = toRateLimitWindow(row.percent, row.resets_at);
+  }
+  return windows;
+}
+
 // Read JSON from stdin.
 let input = '';
 const stdinTimeout = setTimeout(() => process.exit(0), 3000);
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => input += chunk);
-process.stdin.on('end', () => {
+process.stdin.on('end', async () => {
   clearTimeout(stdinTimeout);
   try {
     const data = JSON.parse(input);
@@ -979,6 +1099,16 @@ process.stdin.on('end', () => {
     const blockLimitBar = formatRateLimitBar(data.rate_limits?.five_hour);
     const weeklyLimitBar = formatRateLimitBar(data.rate_limits?.seven_day);
 
+    const modelWindows = wants(...MODEL_WEEKLY_SEGMENT_IDS)
+      ? extractModelWeeklyWindows(await loadUsageBody(claudeDir))
+      : {};
+    const fableLimit = formatRateLimit(modelWindows.fable, '\u25D1');
+    const fableLimitBar = formatRateLimitBar(modelWindows.fable);
+    const opusLimit = formatRateLimit(modelWindows.opus, '\u25D1');
+    const opusLimitBar = formatRateLimitBar(modelWindows.opus);
+    const sonnetLimit = formatRateLimit(modelWindows.sonnet, '\u25D1');
+    const sonnetLimitBar = formatRateLimitBar(modelWindows.sonnet);
+
     let aheadBehind = '';
     let dirty = '';
     let untracked = '';
@@ -1085,6 +1215,12 @@ process.stdin.on('end', () => {
       blockBar: { show: !!blockLimitBar, text: blockLimitBar?.text || '', colorCode: blockLimitBar?.colorCode || '', align: 'left' },
       weekly: { show: !!weeklyLimit, text: weeklyLimit?.text || '', colorCode: weeklyLimit?.colorCode || '', align: 'left' },
       weeklyBar: { show: !!weeklyLimitBar, text: weeklyLimitBar?.text || '', colorCode: weeklyLimitBar?.colorCode || '', align: 'left' },
+      weeklyFable: { show: !!fableLimit, text: fableLimit?.text || '', colorCode: fableLimit?.colorCode || '', align: 'left' },
+      weeklyFableBar: { show: !!fableLimitBar, text: fableLimitBar?.text || '', colorCode: fableLimitBar?.colorCode || '', align: 'left' },
+      weeklyOpus: { show: !!opusLimit, text: opusLimit?.text || '', colorCode: opusLimit?.colorCode || '', align: 'left' },
+      weeklyOpusBar: { show: !!opusLimitBar, text: opusLimitBar?.text || '', colorCode: opusLimitBar?.colorCode || '', align: 'left' },
+      weeklySonnet: { show: !!sonnetLimit, text: sonnetLimit?.text || '', colorCode: sonnetLimit?.colorCode || '', align: 'left' },
+      weeklySonnetBar: { show: !!sonnetLimitBar, text: sonnetLimitBar?.text || '', colorCode: sonnetLimitBar?.colorCode || '', align: 'left' },
       sessTokens: { show: !!(sessionStats && sessionStats.tokens > 0), text: formatTokens(sessionStats?.tokens || 0), align: 'left' },
       sessCost: { show: !!(sessionStats && sessionStats.cost > 0), text: formatCost(sessionStats?.cost || 0), align: 'left' },
       cacheHit: { show: !!cacheHitText, text: cacheHitText, align: 'left' },

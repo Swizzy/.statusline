@@ -44,7 +44,10 @@ Important:
 - **Live from Claude's own local data.** Session tokens, cost, cache hit %, and
   today's spend come from Claude Code's `~/.claude/projects/<cwd>/<session>.jsonl`
   files. Native 5-hour and weekly quota data come from the statusline JSON on
-  stdin via `data.rate_limits`.
+  stdin via `data.rate_limits`. The per-model weekly quotas (Fable, Opus,
+  Sonnet) are the one exception: Claude Code does not put them on stdin, so
+  those segments ask the claude.ai usage endpoint with the OAuth token Claude
+  Code already stores, only when enabled, cached for 60s.
 - **Everything's a skippable segment.** No ledger? No `[ENFORCER]` badge. No
   git repo? No branch or repo name. Segments drop cleanly and take their
   separators with them.
@@ -250,6 +253,9 @@ data simply skips (no empty slot, no dangling separator):
 | Today's cost         | all-session JSONL scan, mtime-filtered, 60s cache       |
 | 5h quota             | `data.rate_limits.five_hour` from Claude stdin          |
 | Weekly quota         | `data.rate_limits.seven_day` from Claude stdin          |
+| Weekly Fable quota   | `GET api.anthropic.com/api/oauth/usage` `limits[]` row scoped to Fable, 60s cache (opt-in) |
+| Weekly Opus quota    | same endpoint, `seven_day_opus`, 60s cache (opt-in)     |
+| Weekly Sonnet quota  | same endpoint, `seven_day_sonnet`, 60s cache (opt-in)   |
 | Messages / 5h (local) | all-session JSONL scan, timestamp-filtered, 60s cache  |
 
 ## Configuration knobs
@@ -276,6 +282,13 @@ The hook re-runs every message and tool call, so it has to be fast:
 - Git subprocesses: `execSync` with 400ms timeout, fail-silent.
 - Cross-session log scan: mtime-gated per file, cached in `os.tmpdir()` for
   60s. Only files touched today or within the 5-hour window are parsed.
+- Model-scoped weekly quotas (`weeklyFable*`, `weeklyOpus*`, `weeklySonnet*`):
+  one HTTPS call per 60s at most, 2.5s timeout, cached in `os.tmpdir()` as
+  `claude-statusline-usage-<hash>.json` (one per `CLAUDE_CONFIG_DIR`). Skipped
+  entirely unless one of those segments is enabled; failures are logged to
+  stderr and the last cached values stay on screen. Needs
+  `<CLAUDE_CONFIG_DIR>/.credentials.json` (claude.ai login); keychain-only
+  macOS setups and API-key sessions simply hide the segments.
 - All ANSI is written to stdout in a single buffered write.
 - Target: < 60ms cold, < 10ms warm (cache hit).
 

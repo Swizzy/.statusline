@@ -795,6 +795,12 @@ const ALL_SEGMENTS = [
   { id: 'blockBar',       label: '5h quota (bar)',   text: '██░░░░░░░░ 23% (4h 12m)', color: 'brightCyan' },
   { id: 'weekly',         label: 'Weekly quota',     text: '\u25D1 41% (3d 5h)',     color: 'brightBlue' },
   { id: 'weeklyBar',      label: 'Weekly quota (bar)', text: '████░░░░░░ 41% (3d 5h)', color: 'brightBlue' },
+  { id: 'weeklyFable',    label: 'Weekly Fable quota',  text: '\u25D1 12% (3d 5h)',     color: 'brightBlue' },
+  { id: 'weeklyFableBar', label: 'Weekly Fable quota (bar)', text: '█░░░░░░░░░ 12% (3d 5h)', color: 'brightBlue' },
+  { id: 'weeklyOpus',     label: 'Weekly Opus quota',   text: '\u25D1 30% (3d 5h)',     color: 'brightBlue' },
+  { id: 'weeklyOpusBar',  label: 'Weekly Opus quota (bar)', text: '███░░░░░░░ 30% (3d 5h)', color: 'brightBlue' },
+  { id: 'weeklySonnet',   label: 'Weekly Sonnet quota', text: '\u25D1 55% (3d 5h)',     color: 'brightBlue' },
+  { id: 'weeklySonnetBar', label: 'Weekly Sonnet quota (bar)', text: '█████░░░░░ 55% (3d 5h)', color: 'brightBlue' },
   { id: 'sessTokens',     label: 'Session tokens',   text: '45.3k',                  color: 'brightCyan' },
   { id: 'sessCost',       label: 'Session cost',     text: '$2.14',                  color: 'brightGreen' },
   { id: 'cacheHit',       label: 'Cache hit %',      text: '78% cached',             color: 'orange' },
@@ -2034,6 +2040,7 @@ function renderPromptOutput() {
     .filter(seg => seg && enabledSet.has(seg.id));
   const wantsBlock = active.some(s => s.id === 'block');
   const wantsWeekly = active.some(s => s.id === 'weekly');
+  const wantsModelWeekly = active.some(s => /^weekly(Fable|Opus|Sonnet)(Bar)?$/.test(s.id));
   const sep = currentSeparator();
   const orderStr = active.map(s => s.label || s.text).join(' · ');
   const segLines = active.map(s => `  - ${s.label || s.text} → ${describeSegment(s)}`).join('\n');
@@ -2063,9 +2070,10 @@ Requirements:
 - Each segment is detected independently in the script. If its condition is not met at runtime, skip it (no empty slots, no dangling separator).
 - Preserve existing safety guards: outer try/catch on all I/O, cap filesystem walk-ups, stop at \$HOME.
 - Keep the caveman flag-file detection (\`~/.claude/.caveman-active\`) unchanged. For Plan Enforcer, prefer session-matching named stages from \`.plan-enforcer/statusline-state.json\`, but if that state is numeric task progress like \`4/23\` let the live \`.plan-enforcer/ledger.md\` progress win so stale cached counts never stick. Do not revive ENFORCER from stale packet files alone, do not treat a home-level \`.plan-enforcer/\` as the current project, and when a PE wrapper chains into this hook let the native enforcer segment render so preset captions stay aligned.
-- Never probe Anthropic APIs, read OAuth credentials, or scrape \`/usage\` from the statusline. If Claude Code already provides a field on stdin, use that field directly.
+- Never probe Anthropic APIs, read OAuth credentials, or scrape \`/usage\` from the statusline, except for the model-scoped weekly quota segments described below. If Claude Code already provides a field on stdin, use that field directly.
 ${wantsBlock ? '- For the 5-hour quota segment, read `data.rate_limits?.five_hour.used_percentage` and `data.rate_limits?.five_hour.resets_at` from the statusline JSON on stdin. Hide the segment entirely when `rate_limits.five_hour` is absent.' : ''}
 ${wantsWeekly ? '- For the weekly quota segment, read `data.rate_limits?.seven_day.used_percentage` and `data.rate_limits?.seven_day.resets_at` from the statusline JSON on stdin. Hide the segment entirely when `rate_limits.seven_day` is absent.' : ''}
+${wantsModelWeekly ? '- For the Fable / Opus / Sonnet weekly quota segments: stdin has no such field. Only when one of these segments is enabled, GET \`https://api.anthropic.com/api/oauth/usage\` with \`Authorization: Bearer <claudeAiOauth.accessToken from ~/.claude/.credentials.json>\`, \`anthropic-beta: oauth-2025-04-20\`, a 2.5s timeout, and a 60s cache in \`os.tmpdir()\`. Opus and Sonnet come from \`seven_day_opus\` / \`seven_day_sonnet\` (\`utilization\` 0-100, ISO \`resets_at\`); Fable is the \`limits[]\` row with \`kind: "weekly_scoped"\` and \`scope.model.display_name: "Fable"\` (\`percent\`). Never use the refresh token. On any failure log to stderr and keep showing the cached values; hide the segments when nothing is cached.' : ''}
 ${state.showCaptions && state.segments.some(s => state.enabled.includes(s.id) && s.caption) ? `- Emit a SECOND line after the main statusline, separated by \`\\n\`, containing dim-gray lowercase captions aligned under each segment. Captions per segment are shown in the "Segments (with styling)" list above (look for \`caption: "..."\`). Each caption must be padded (space-right) to match the visible width of its corresponding segment on line 1, so captions sit directly underneath. Spacers between captions must match the visible width of the separator used above them (including any per-segment \`sep-before\` override). Use ANSI \`\\x1b[2;90m\` for the caption line and close with \`\\x1b[0m\`. Claude Code renders multi-line statuslines correctly — confirmed via spike test.` : ''}
 - For any badge not yet implemented (git branch, ahead/behind, dirty, untracked, PR count, commit age, time, session duration, node/python version, battery, tokens saved, enforcer progress, GSD phase, cost estimate, todo count, aws/kubectl/gcloud context, pomodoro), add detection blocks with:
   * Short timeout (< 500ms).
